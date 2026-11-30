@@ -18,7 +18,9 @@ class Calibrator:
     def __init__(self, run_function, parameter_registry,
                  objective_function, warmup=0,
                  algorithm='differential_evolution',
-                 algorithm_options=None):
+                 algorithm_options=None,
+                 drop_nan_observations=True,
+                 failure_penalty=1e6):
         """
         Parameters
         ----------
@@ -53,6 +55,17 @@ class Calibrator:
             scipy.optimize.differential_evolution for available
             options (e.g. maxiter, popsize, tol, seed, workers).
             If None, scipy defaults are used.
+        drop_nan_observations : bool
+            If True (default), timesteps where an observation is NaN/inf are
+            excluded from the objective function, separately for each output
+            variable. The model still simulates the full series (storage is a
+            running state); only the comparison skips the gaps.
+            If False, observations are used as given, so any NaN in them makes
+            the score non-finite and it is replaced by failure_penalty.
+        failure_penalty : float
+            Finite score returned when the simulation or the objective is
+            non-finite (e.g. unstable integration), so the optimizer always
+            sees well-defined numbers.
         """
         self.run_function = run_function
         self.registry = parameter_registry
@@ -60,6 +73,8 @@ class Calibrator:
         self.warmup = warmup
         self.algorithm = algorithm
         self.algorithm_options = algorithm_options or {}
+        self.drop_nan_observations = drop_nan_observations
+        self.failure_penalty = failure_penalty
 
         # Calibration results, populated after calibrate() is called
         self.best_parameters = None
@@ -96,8 +111,24 @@ class Calibrator:
         obs_trimmed = tuple(o[self.warmup:] for o in observations)
         sim_trimmed = tuple(s[self.warmup:] for s in simulated)
 
-        # Evaluate and record objective function
-        score = self.objective_function(obs_trimmed, sim_trimmed)
+        # Drop timesteps where the observation is missing (per output variable)
+        if self.drop_nan_observations:
+            masked_obs, masked_sim = [], []
+            for o, s in zip(obs_trimmed, sim_trimmed):
+                valid = np.isfinite(o)
+                masked_obs.append(o[valid])
+                masked_sim.append(s[valid])
+            obs_trimmed, sim_trimmed = tuple(masked_obs), tuple(masked_sim)
+
+        # Failed run (e.g. unstable integration) or non-finite score -> finite penalty
+        if not all(np.all(np.isfinite(s)) for s in sim_trimmed):
+            score = self.failure_penalty
+        else:
+            # evaluate and record objective function
+            score = self.objective_function(obs_trimmed, sim_trimmed)
+            if not np.isfinite(score):
+                score = self.failure_penalty
+
         self.convergence_history.append(score)
 
         return score

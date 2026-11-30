@@ -162,7 +162,7 @@ class JKPowerReservoir(BaseReservoir):
                     y0=self.initial_storage, dt=self.dt
                 )
             )
-    
+
     def initialize_ranked_storage(self):
         """
         Computes the initial ranked storage and "old" storage based on the
@@ -421,7 +421,7 @@ class PBPowerReservoir(BaseReservoir):
             The "storage" state variable is the sum of both the
             dynamic and residual storage.
         """
-        
+
         # Forward base attributes to BaseReservoir
         super().__init__(**kwargs)
 
@@ -442,7 +442,7 @@ class PBPowerReservoir(BaseReservoir):
                 self.s_star = s_star
             else:
                 self.output_ET = ET_timeseries
-    
+
     def _define_ET(self):
         """
         Returns the internal ET function, which is computed as a piecewise linear
@@ -464,7 +464,7 @@ class PBPowerReservoir(BaseReservoir):
             return ETp * np.minimum(1, np.maximum(((S-W)/(n*Zr) - sw) / (s_star - sw), 0))
 
         return ET_function
-    
+
     def _define_storage_ode(self):
         """
         Returns the ODE function dS/dt = f(S, IN, ETp) for the power law
@@ -495,14 +495,16 @@ class PBPowerReservoir(BaseReservoir):
             ET_func = self._define_ET()
 
             def ode(S, IN, ETp):
-                return IN - ET_func(S, ETp) - a * ((S-W)/(n*Zr))**b
+                S_eff = np.maximum(S , W)  # no outflow below residual storage
+                return IN - ET_func(S_eff, ETp) - a * ((S_eff-W)/(n*Zr))**b
 
         else:
             def ode(S, IN):
-                return IN - a * ((S-W)/(n*Zr))**b
+                S_eff = np.maximum(S , W)
+                return IN - a * ((S_eff-W)/(n*Zr))**b
 
         return ode
-    
+
     def solve_storage_and_output(self):
         """
         Solves the (dynamic) storage ODE and computes the output flux timeseries

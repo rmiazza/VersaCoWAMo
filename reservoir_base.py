@@ -98,11 +98,11 @@ class BaseReservoir(BaseElement, ABC):
                 raise ValueError('Missing maximal age to be tracked.')
             else:
                 self.num_ages_tracked = num_ages_tracked
-        
+
         # Evapotranspiration initialization (to be overridden by subclasses)
         self.compute_ET = False
         self.alpha_ET = 1
-    
+
     def get_parameter(self, key):
         """Returns the value of a parameter by key."""
         if key not in self._parameters:
@@ -145,42 +145,80 @@ class BaseReservoir(BaseElement, ABC):
         self.input_flux = None
         self.input_concentration = None
         self.input_TTD = None
-    
+
+    @staticmethod
+    def _survival(S0, J, O, dt):
+        """
+        Fraction of the water stored at t that is still stored at t+dt
+        (well-mixed store, fluxes constant over the step).
+
+        Numerically stable version of the survival function with Tylor series
+        in case of small values to avoid division by zero.
+        """
+        if S0 <= 0:
+            return 0.0
+        x = (J - O) * dt / S0              # = S1/S0 - 1
+        if x <= -1:                        # store empties during the step
+            return 0.0
+        k = O * dt / S0
+        phi = 1 - x / 2 + x * x / 3 if abs(x) < 1e-6 else np.log1p(x) / x
+        return np.exp(-k * phi)
+
     def solve_ranked_storage(self):
         """
-        Solves the water age balance only.
+        Solves the water age balance (exact for a well-mixed store with
+        fluxes constant over each time step).
+
+        Conventions (entry-time labelling, end-of-step reference):
+        - ranked_storage[i, k]: water stored at t_i that entered the system
+        in [t_i - (k+1)dt, t_i - k dt]; S_old[i]: everything older.
+        - input_TTD[i, k] / output_TTD[i, k]: fraction of the flux over
+        [t_i, t_i + dt] that belongs to bin k of the storage at t_i + dt.
+        The old-water fraction is 1 - sum over k.
         """
-        # Initialize ranked storage matrix
-        self.ranked_storage = np.zeros([len(self.storage), self.num_ages_tracked], dtype=float)
+        n_steps = len(self.input_flux)
+        n_ages = self.num_ages_tracked
+        dt = self.dt
 
-        # Initialize old storage
-        self.S_old = np.zeros(len(self.storage))
+        self.ranked_storage = np.zeros([n_steps + 1, n_ages])
+        self.S_old = np.zeros(n_steps + 1)
+        self.output_TTD = np.zeros([n_steps, n_ages])
+        self.output_old_fraction = np.zeros(n_steps)
 
-        # Set initial values for t=0
-        self.ranked_storage[0, :], self.S_old[0] = self.initialize_ranked_storage()  # reservoir-specific
+        self.ranked_storage[0, :], self.S_old[0] = self.initialize_ranked_storage()
 
-        # Define local ET in case no evapotranspiration is taken into account
-        if self.compute_ET:
-            ET_flux = self.output_ET
-        else:
-            ET_flux = np.zeros_like(self.input_flux)
+        ET_flux = self.output_ET if self.compute_ET else np.zeros_like(self.input_flux)
 
-        # Update ranked and old storage for each timestep
         for i, (IN, ET, OUT) in enumerate(zip(self.input_flux, ET_flux, self.output_flux)):
-            # Aging
-            ranked_storage_next = np.roll(self.ranked_storage[i, :], shift=1)
-            ranked_storage_next[0] = 0
-            self.S_old[i+1] = self.S_old[i] + self.ranked_storage[i, -1]
+            O = OUT + ET
+            S0, S1 = self.storage[i], self.storage[i + 1]
 
-            # Input water
-            ranked_storage_next = ranked_storage_next + IN * self.dt * self.input_TTD[i, :]
-            self.S_old[i+1] = self.S_old[i+1] + IN * self.dt * (1 - np.sum(self.input_TTD[i, :]))
+            # Aging: shift by one bin, last tracked bin goes to the old store
+            shifted = np.zeros(n_ages)
+            shifted[1:] = self.ranked_storage[i, :-1]
+            old_shifted = self.S_old[i] + self.ranked_storage[i, -1]
 
-            # Output water
-            ranked_storage_next = ranked_storage_next / (1 + (OUT + ET) * self.dt / self.storage[i+1])
-            self.S_old[i+1] = self.S_old[i+1] / (1 + (OUT + ET) * self.dt / self.storage[i+1])
+            # Input age distribution (old fraction = remainder)
+            w = self.input_TTD[i, :]
+            w_old = max(1.0 - w.sum(), 0.0)
 
-            self.ranked_storage[i+1, :] = ranked_storage_next
+            # Water present at t survives with f; water entering
+            # during the step leaves S1 - f*S0 in storage, split by w
+            f = self._survival(S0, IN, O, dt)
+            new = max(S1 - f * S0, 0.0) if IN > 0 else 0.0
+
+            s_next = f * shifted + w * new
+            old_next = f * old_shifted + w_old * new
+            self.ranked_storage[i + 1, :] = s_next
+            self.S_old[i + 1] = old_next
+
+            # Output age distribution: mass balance per class over the step
+            if O > 0:
+                out = np.maximum(shifted + w * IN * dt - s_next, 0.0)
+                out_old = max(old_shifted + w_old * IN * dt - old_next, 0.0)
+                total = out.sum() + out_old       # = O*dt up to round-off
+                self.output_TTD[i, :] = out / total
+                self.output_old_fraction[i] = out_old / total
 
     def solve_storage_and_output(self):
         """
@@ -202,7 +240,7 @@ class BaseReservoir(BaseElement, ABC):
                 dt=self.dt
             )
         )
-    
+
     def initialize_concentration(self):
         """
         Initializes the storage concentration. Based on the analytical solution
@@ -331,9 +369,9 @@ class BaseReservoir(BaseElement, ABC):
 
             C_ET[i] = (
                 alpha_ET_ * (C_s_i
-                            + 2*(C_s_i + dt/2*k1)
-                            + 2*(C_s_i + dt/2*k2)
-                            +   (C_s_i + dt  *k3))
+                             + 2*(C_s_i + dt/2*k1)
+                             + 2*(C_s_i + dt/2*k2)
+                             + (C_s_i + dt*k3))
                 / 6
             )
 
@@ -364,14 +402,17 @@ class BaseReservoir(BaseElement, ABC):
         self.delete_inputs()
 
         if self.concentration_computation and self.age_computation:
-            # Case concentration and ranked storage
-            return [tuple((self.output_flux, self.output_concentration,
-                        self.ranked_storage[1:, :] / self.storage[1:, np.newaxis]))]
-        
+            # Case concentration and transit times
+            return [tuple((self.output_flux, self.output_concentration, self.output_TTD))]
+
         if self.concentration_computation:
             # Case concentration only
             return [tuple((self.output_flux, self.output_concentration, None))]
-        
+
+        if self.age_computation:
+            # Case transit times only
+            return [tuple((self.output_flux, None, self.output_TTD))]
+
         return [tuple((self.output_flux, None, None))]
 
     @abstractmethod
